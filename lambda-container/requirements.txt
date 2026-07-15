@@ -1,0 +1,7 @@
+boto3>=1.34.0
+pymysql>=1.1.0
+psycopg2-binary>=2.9.9
+pymssql>=2.2.8
+oracledb>=2.0.0
+ibm_db>=3.2.3
+pymongo>=4.6.1
