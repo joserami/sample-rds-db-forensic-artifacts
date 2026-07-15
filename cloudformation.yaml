@@ -1,0 +1,327 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'RDS Forensic Analysis System'
+
+Parameters:
+  ScriptsBucket:
+    Type: String
+    Description: S3 bucket containing SQL scripts
+  
+  ArtifactsBucket:
+    Type: String
+    Description: S3 bucket for storing forensic artifacts
+  
+  DatabaseUsername:
+    Type: String
+    Description: Database username for forensic analysis
+    Default: forensic_user
+  
+  DatabasePasswordSecretArn:
+    Type: String
+    Description: ARN of Secrets Manager secret containing database password
+  
+  LambdaImageUri:
+    Type: String
+    Description: ECR image URI for Lambda container
+  
+  VpcId:
+    Type: String
+    Description: VPC ID where RDS instances are located (optional)
+    Default: ''
+  
+  SubnetIds:
+    Type: CommaDelimitedList
+    Description: Subnet IDs for Lambda (optional, required if VpcId provided)
+    Default: ''
+  
+  MaxConcurrentWorkers:
+    Type: Number
+    Description: Maximum concurrent worker Lambda executions
+    Default: 50
+    MinValue: 1
+    MaxValue: 1000
+
+Conditions:
+  UseVpc: !Not [!Equals [!Ref VpcId, '']]
+
+Resources:
+  # SQS Queue for distributing work
+  ForensicQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: rds-forensics-queue
+      VisibilityTimeout: 900  # 15 minutes (Lambda max timeout)
+      MessageRetentionPeriod: 86400  # 24 hours
+      KmsMasterKeyId: alias/aws/sqs
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ForensicDLQ.Arn
+        maxReceiveCount: 3
+
+  ForensicDLQ:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: rds-forensics-dlq
+      MessageRetentionPeriod: 1209600  # 14 days
+      KmsMasterKeyId: alias/aws/sqs
+
+  # IAM Role for Main Lambda
+  MainLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rds-forensics-main-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !If [UseVpc, arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole, !Ref AWS::NoValue]
+      Policies:
+        - PolicyName: RDSForensicsMainPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sqs:SendMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ForensicQueue.Arn
+              - Effect: Allow
+                Action:
+                  - kms:GenerateDataKey
+                  - kms:Decrypt
+                Resource: !Sub 'arn:aws:kms:${AWS::Region}:${AWS::AccountId}:alias/aws/sqs'
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt WorkerLambda.Arn
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ScriptsBucket}'
+                  - !Sub 'arn:aws:s3:::${ScriptsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub 'arn:aws:s3:::${ArtifactsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabasePasswordSecretArn
+
+  # IAM Role for Worker Lambda
+  WorkerLambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: rds-forensics-worker-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        - !If [UseVpc, arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole, !Ref AWS::NoValue]
+      Policies:
+        - PolicyName: RDSForensicsWorkerPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - sqs:ReceiveMessage
+                  - sqs:DeleteMessage
+                  - sqs:GetQueueAttributes
+                Resource: !GetAtt ForensicQueue.Arn
+              - Effect: Allow
+                Action:
+                  - kms:Decrypt
+                  - kms:GenerateDataKey
+                Resource: !Sub 'arn:aws:kms:${AWS::Region}:${AWS::AccountId}:alias/aws/sqs'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub 'arn:aws:s3:::${ScriptsBucket}'
+                  - !Sub 'arn:aws:s3:::${ScriptsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                Resource: !Sub 'arn:aws:s3:::${ArtifactsBucket}/*'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref DatabasePasswordSecretArn
+
+  # Security Group for Lambda (if VPC)
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseVpc
+    Properties:
+      GroupDescription: Security group for RDS forensics Lambda functions
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          Description: MySQL/Aurora
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          Description: PostgreSQL
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 1433
+          ToPort: 1433
+          Description: SQL Server
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 1521
+          ToPort: 1521
+          Description: Oracle
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 50000
+          ToPort: 50000
+          Description: DB2
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 27017
+          ToPort: 27017
+          Description: DocumentDB
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          Description: HTTPS for AWS APIs
+          CidrIp: 0.0.0.0/0
+
+  # Main Lambda Function
+  MainLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: rds-forensics-main
+      Role: !GetAtt MainLambdaRole.Arn
+      PackageType: Image
+      Code:
+        ImageUri: !Ref LambdaImageUri
+      ImageConfig:
+        Command: ['main.handler']
+      Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          SCRIPTS_BUCKET: !Ref ScriptsBucket
+          ARTIFACTS_BUCKET: !Ref ArtifactsBucket
+          DB_USERNAME: !Ref DatabaseUsername
+          DB_PASSWORD_SECRET_ARN: !Ref DatabasePasswordSecretArn
+          WORKER_QUEUE_URL: !Ref ForensicQueue
+          WORKER_LAMBDA_ARN: !GetAtt WorkerLambda.Arn
+          MAX_CONCURRENT_WORKERS: !Ref MaxConcurrentWorkers
+      VpcConfig: !If
+        - UseVpc
+        - SubnetIds: !Ref SubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroup
+        - !Ref AWS::NoValue
+
+  # Worker Lambda Function
+  WorkerLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: rds-forensics-worker
+      Role: !GetAtt WorkerLambdaRole.Arn
+      PackageType: Image
+      Code:
+        ImageUri: !Ref LambdaImageUri
+      ImageConfig:
+        Command: ['worker.handler']
+      Timeout: 900
+      MemorySize: 1024
+      ReservedConcurrentExecutions: !Ref MaxConcurrentWorkers
+      Environment:
+        Variables:
+          SCRIPTS_BUCKET: !Ref ScriptsBucket
+          ARTIFACTS_BUCKET: !Ref ArtifactsBucket
+          DB_USERNAME: !Ref DatabaseUsername
+          DB_PASSWORD_SECRET_ARN: !Ref DatabasePasswordSecretArn
+      VpcConfig: !If
+        - UseVpc
+        - SubnetIds: !Ref SubnetIds
+          SecurityGroupIds:
+            - !Ref LambdaSecurityGroup
+        - !Ref AWS::NoValue
+
+  # SQS Event Source Mapping
+  WorkerEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt ForensicQueue.Arn
+      FunctionName: !Ref WorkerLambda
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+      ScalingConfig:
+        MaximumConcurrency: !Ref MaxConcurrentWorkers
+
+  # EventBridge Rule (optional, disabled by default)
+  DailyScanRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: rds-forensics-daily-scan
+      Description: Daily RDS forensic scan
+      ScheduleExpression: 'cron(0 2 * * ? *)'  # 2 AM UTC daily
+      State: DISABLED
+      Targets:
+        - Arn: !GetAtt MainLambda.Arn
+          Id: MainLambdaTarget
+          Input: '{}'
+
+  # Permission for EventBridge to invoke Lambda
+  EventBridgeInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref MainLambda
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt DailyScanRule.Arn
+
+Outputs:
+  MainLambdaArn:
+    Description: ARN of the main orchestrator Lambda
+    Value: !GetAtt MainLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-MainLambdaArn'
+
+  WorkerLambdaArn:
+    Description: ARN of the worker Lambda
+    Value: !GetAtt WorkerLambda.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-WorkerLambdaArn'
+
+  QueueUrl:
+    Description: URL of the SQS queue
+    Value: !Ref ForensicQueue
+    Export:
+      Name: !Sub '${AWS::StackName}-QueueUrl'
+
+  DLQUrl:
+    Description: URL of the dead letter queue
+    Value: !Ref ForensicDLQ
+    Export:
+      Name: !Sub '${AWS::StackName}-DLQUrl'
