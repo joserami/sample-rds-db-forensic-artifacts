@@ -1,0 +1,5 @@
+/* Oracle equivalent of MSSQL get_cpu_numa.sql — OS CPU stats */
+SELECT STAT_NAME AS "Metric", VALUE AS "Value", SYSDATE AS runtime FROM V$OSSTAT
+WHERE STAT_NAME IN ('NUM_CPUS', 'NUM_CPU_CORES', 'NUM_CPU_SOCKETS', 'IDLE_TIME', 'BUSY_TIME',
+    'USER_TIME', 'SYS_TIME', 'IOWAIT_TIME', 'LOAD', 'PHYSICAL_MEMORY_BYTES');
+/

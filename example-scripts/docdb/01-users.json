@@ -1,0 +1,6 @@
+{
+  "db": "admin",
+  "collection": "system.users",
+  "operation": "find",
+  "query": {}
+}
