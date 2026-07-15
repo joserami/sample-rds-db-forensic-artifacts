@@ -63,6 +63,6 @@ aws lambda invoke --function-name rds-forensics-main --payload '{}' response.jso
 
 ## License
 
-This project is licensed under the MIT-0 License. See [LICENSE](LICENSE).
+This project is licensed under the Apache-2.0 license License. See [LICENSE](LICENSE).
 
-Third-party dependency licenses are documented in `LICENSE.*` files in this repository.
+Third-party dependency licenses are documented in `Notice.txt` files in this repository.
