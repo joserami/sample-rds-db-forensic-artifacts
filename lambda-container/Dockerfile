@@ -1,5 +1,10 @@
 FROM public.ecr.aws/lambda/python:3.12
 
+# Apply the latest Amazon Linux 2023 security updates. The base image can lag behind them, and its dnf is locked to
+# the image's own release, so a plain "dnf upgrade" finds nothing.
+RUN dnf -y --releasever=latest upgrade \
+    && dnf clean all
+
 # Install system dependencies for database drivers
 RUN dnf install -y \
     unixODBC-devel \
